@@ -10,20 +10,20 @@ Inspired by and partially derived from the PSVita port.
 
 ## Controls:
 
-In menus:
-D-Pad - Select options
-Circle Pad - Select options or scroll
-A Button - Confirm/Accept
-B Button - Back/Cancel
+In menus: <br>
+D-Pad - Select options <br>
+Circle Pad - Select options or scroll <br>
+A Button - Confirm/Accept <br>
+B Button - Back/Cancel <br>
 
-In races:
-D-Pad/Circle Pad - Steer
-A Button: Accelerate
-B/L/Y Button: Brake/Drift
-X/R/Double-tap A Button - Nitro
-Start - Pause
+In races: <br>
+D-Pad/Circle Pad - Steer <br>
+A Button: Accelerate <br>
+B/L/Y Button: Brake/Drift <br>
+X/R/Double-tap A Button - Nitro <br>
+Start - Pause <br>
 
-(Sometimes the touch screen can be used on menus that appear on the bottom screen)
+(Sometimes the touch screen can be used on menus that appear on the bottom screen) <br>
 
 ## Build the 3DS launcher
 
