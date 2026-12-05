@@ -8,6 +8,23 @@ not included in this source tree.
 
 Inspired by and partially derived from the PSVita port.
 
+## Controls:
+
+In menus:
+D-Pad - Select options
+Circle Pad - Select options or scroll
+A Button - Confirm/Accept
+B Button - Back/Cancel
+
+In races:
+D-Pad/Circle Pad - Steer
+A Button: Accelerate
+B/L/Y Button: Brake/Drift
+X/R/Double-tap A Button - Nitro
+Start - Pause
+
+(Sometimes the touch screen can be used on menus that appear on the bottom screen)
+
 ## Build the 3DS launcher
 
 Use devkitARM, libctru, citro3d, picasso, smdhtool, and 3dsxtool.
