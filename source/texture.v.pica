@@ -1,0 +1,33 @@
+.out position position
+.out texcoord texcoord0
+.out rgba color
+.out reflection texcoord1
+
+.bool menu_curve
+.fvec parallax
+.constf depth_curve(0.64, 2.0, 0.38, 0.28)
+.proc main
+    mov r0, v0
+    mul r1.x, parallax.y, v0.z
+    add r1.x, v0.w, r1.x
+    ifu menu_curve
+        mul r2.x, depth_curve.x, v0.w
+        mul r3.x, depth_curve.y, v0.z
+        add r2.x, r2.x, r3.x
+        max r1.x, r1.x, r2.x
+        mul r2.x, depth_curve.z, v0.w
+        mul r3.x, depth_curve.w, v0.z
+        add r2.x, r2.x, r3.x
+        max r1.x, r1.x, r2.x
+    .end
+    mul r1.x, parallax.x, r1.x
+    add r0.y, v0.y, r1.x
+    mul r0.y, parallax.z, r0.y
+    mul r2.y, parallax.w, v0.w
+    add r0.y, r0.y, r2.y
+    mov position, r0
+    mov texcoord, v1
+    mov rgba, v2
+    mov reflection, v3
+    end
+.end
