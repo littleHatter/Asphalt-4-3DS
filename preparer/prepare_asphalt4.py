@@ -11,6 +11,7 @@ from zipfile import BadZipFile, ZipFile
 from prepare_intro import prepare as prepare_intro
 from prepare_loading_hints import REPLACEMENTS, update_archive
 from prepare_music import convert_music
+from prepare_sf import expand_placeholders
 from prepare_ui import prepare as prepare_ui
 
 RESOURCES = Path(__file__).resolve().parent
@@ -73,6 +74,9 @@ def prepare(ipa, root, ffmpeg, progress=print):
                         REPLACEMENTS[544] = (original, "HOLD A TO ACCELERATE. DOUBLE-TAP A OR PRESS X OR R TO BOOST.")
                         REPLACEMENTS[564] = (REPLACEMENTS[564][0], REPLACEMENTS[544][1])
                         data = update_archive(data)
+                    elif name == "tracksl.bar":
+                        progress("Applying the San Francisco course fix.")
+                        data = expand_placeholders(data)
                     (bundle / name).write_bytes(data)
             progress("Preparing interface textures and soundtrack.")
             prepare_ui(ipa, game / "ui-baked")

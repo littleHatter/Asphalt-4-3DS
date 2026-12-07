@@ -38,3 +38,5 @@ The GUI worker was run under Linux with the supplied stock IPA. Its output
 was compared to a fresh run of the previous command-line preparer. An
 occupied destination was rejected. The Windows GUI build and the native
 file dialogs still need a Windows check.
+
+Baseline update: includes the hardware-tested San Francisco course fix.
