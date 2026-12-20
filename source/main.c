@@ -140,6 +140,8 @@ static bool profile_verbose, archive_cache_disabled, profile_sync_log;
 
 void profile_work(ProfileWork work, uint64_t ticks, uint64_t bytes)
 {
+    if (!report)
+        return;
     profile_totals[work].ticks += ticks;
     profile_totals[work].bytes += bytes;
     ++profile_totals[work].calls;
@@ -149,6 +151,8 @@ void profile_work(ProfileWork work, uint64_t ticks, uint64_t bytes)
 
 static void profile_checkpoint(const char *name, unsigned state)
 {
+    if (!report)
+        return;
     static const char *const names[] = {
         "open", "seek", "read", "inflate", "pvrtc", "texture", "log", "archive_refill",
         "texture_tile", "texture_mips", "texture_flush"
@@ -173,6 +177,8 @@ static void profile_checkpoint(const char *name, unsigned state)
 
 void probe_log(const char *fmt, ...)
 {
+    if (!report)
+        return;
     if (!strncmp(fmt, "DRAW ", 5) || !strncmp(fmt, "GUEST ", 6) ||
         !strncmp(fmt, "GLES ", 5) || !strncmp(fmt, "NEW ", 4) ||
         !strncmp(fmt, "DELETE ", 7) || !strncmp(fmt, "TEXTURE ", 8) ||
@@ -192,7 +198,7 @@ void probe_log(const char *fmt, ...)
     va_end(args);
     if (profile_sync_log || !strncmp(fmt, "STOP ", 5) ||
         !strncmp(fmt, "ERROR ", 6) || !strncmp(fmt, "UNRESOLVED ", 11) ||
-        !strncmp(fmt, "INPUT game ", 11) || !strncmp(fmt, "GARAGE page=", 12) ||
+        !strncmp(fmt, "INPUT game ", 11) || !strncmp(fmt, "GARAGE page=", 12) || !strncmp(fmt, "GARAGE PROFILE ", 15) ||
         !strcmp(fmt, "%s page=%d\n") || !strncmp(fmt, "PACE ", 5) ||
         !strncmp(fmt, "APT ", 4) || !strncmp(fmt, "RESULT ", 7) ||
         !strncmp(fmt, "BEGIN RX ", 9) || !strncmp(fmt, "END RX ", 7))
@@ -342,7 +348,7 @@ static void enforce_screen_tap(void)
 }
 
 static unsigned physical_steering;
-static bool throttle_held, suppress_countdown_release;
+static bool throttle_held, request_player_drive, suppress_countdown_release;
 uintptr_t race_steering_resume;
 extern void bridge_race_steering(void);
 
@@ -358,6 +364,8 @@ void update_race_car(uintptr_t car, unsigned flags, uintptr_t cars, uintptr_t ro
     if (car == player_car) {
         if (!throttle_held)
             combined &= ~4u;
+        else if (request_player_drive && !(flags & 8u))
+            combined |= 4u;
         if (suppress_countdown_release)
             combined &= ~0x20u;
     }
@@ -518,6 +526,8 @@ static void dispatch_race_buttons(unsigned held, unsigned pressed)
     /* The original HUD switches from 1 to GO at 4000 on this timer. */
     bool countdown = playing && *(const uint32_t *)(playing + 0x484) < 4000;
     throttle_held = driving && (held & KEY_A);
+    request_player_drive = throttle_held && !countdown &&
+                           !(held & (targets[0].keys | KEY_START));
     if (!driving || countdown || (pressed & KEY_START)) {
         first_a_press = 0;
         a_nitro = false;
@@ -633,6 +643,25 @@ static const uint8_t *current_menu(void)
 static bool tuning_page(int page)
 {
     return page == GARAGE_TUNING || page == GARAGE_TUNING_ITEMS || page == GARAGE_BUY_ITEM;
+}
+
+static bool garage_reuse_enabled = true;
+static bool race_reuse_enabled;
+
+bool game_race_reuse_enabled(void)
+{
+    return race_reuse_enabled;
+}
+
+bool game_garage_reuse_enabled(void)
+{
+    return garage_reuse_enabled;
+}
+
+bool game_garage_profile_active(void)
+{
+    const uint8_t *menu = race_state() == 9 ? current_menu() : NULL;
+    return menu && *(const int *)(menu + 0x7c) == GARAGE_CAR;
 }
 
 UiAlignmentPage game_ui_alignment_page(void)
@@ -2596,97 +2625,117 @@ static bool prepare_hardware_code(void)
 }
 #endif
 
+static void close_report(void)
+{
+    if (report) {
+        fclose(report);
+        report = NULL;
+    }
+}
+
 int main(void)
 {
     gfxInitDefault();
     aptSetHomeAllowed(true);
     mkdir("sdmc:/3ds", 0777);
     mkdir("sdmc:/3ds/Asphalt4", 0777);
-    report = fopen("sdmc:/3ds/Asphalt4/render.log", "w");
-    if (report) {
-        uint64_t start = osGetTime();
-        FILE *verbose = fopen("sdmc:/3ds/Asphalt4/profile-verbose.txt", "r");
-        profile_verbose = verbose != NULL;
-        if (verbose)
-            fclose(verbose);
-        FILE *cache = fopen("sdmc:/3ds/Asphalt4/profile-no-archive-cache.txt", "r");
-        archive_cache_disabled = cache != NULL;
-        if (cache)
-            fclose(cache);
-        FILE *sync_log = fopen("sdmc:/3ds/Asphalt4/profile-sync-log.txt", "r");
-        profile_sync_log = sync_log != NULL || profile_verbose;
-        if (sync_log)
-            fclose(sync_log);
-        FILE *reference = fopen("sdmc:/3ds/Asphalt4/profile-reference-tiling.txt", "r");
-        bool reference_tiling = reference != NULL;
-        if (reference)
-            fclose(reference);
-        render_set_reference_tiling(reference_tiling);
-        if (!profile_sync_log)
-            setvbuf(report, NULL, _IOFBF, 16 * 1024);
-        profile_started = profile_previous = svcGetSystemTick();
-        probe_log("PROFILE mode verbose=%u archive_cache=%s sync_log=%u tiling=%s\n",
-                  profile_verbose, archive_cache_disabled ? "off" : "race-loading", profile_sync_log,
-                  reference_tiling ? "reference" : "lookup");
-#ifdef ASPHALT_HARDWARE
-        bool new3ds = false;
-        probe_log("Asphalt 4 / New 3DS race diagnostic\n");
-        if (R_SUCCEEDED(APT_CheckNew3DS(&new3ds))) {
-            if (new3ds)
-                osSetSpeedupEnable(true);
-            image = memalign(4096, (TOTAL + 4095) & ~4095u);
-            probe_log("PROFILE hardware new3ds=%u\n", new3ds);
-        } else
-            probe_log("ERROR could not identify the 3DS model\n");
-#else
-        probe_log("Asphalt 4 Stage 2 / Azahar-only textured draw probe\n");
-        image = malloc(TOTAL);
-#endif
-        probe_log("IMAGE reservation %u bytes (temporary input %u bytes)\n",
-                 (unsigned)TOTAL, EXPECTED_SIZE);
-        if (image && load_image()) {
-            if (!play_opening_movie()) {
-                fclose(report);
-                gfxExit();
-                return 0;
-            }
-            profile_checkpoint("image_loaded", 0);
-            bind_calls();
-            install_archive_inflate();
-            install_audio_hooks();
-            install_race_steering();
-            disable_play_more_games();
-            remove_info_entries();
-            configure_race_menus();
-            remove_unavailable_menu_actions();
-#ifdef ASPHALT_HARDWARE
-            if (prepare_hardware_code()) {
-                probe_log("BEGIN whole instruction-cache invalidate\n");
-                invalidate_code();
-                probe_log("END whole instruction-cache invalidate\n");
-                run_guest();
-            } else {
-                probe_log("ERROR code permission transition failed\n");
-            }
-#else
-            invalidate_code();
-            run_guest();
-#endif
-        } else if (!image) {
-            probe_log("ERROR image allocation failed\n");
-        }
-        probe_log("ELAPSED %llu ms system clock (load to stop)\n",
-                 (unsigned long long)(osGetTime() - start));
-#ifdef ASPHALT_HARDWARE
-        probe_log("RESULT %s (hardware race diagnostic)\n", test_exited ? "USER EXIT" : "STOPPED");
-#else
-        probe_log("RESULT FAIL (normal engine startup trace stopped)\n");
-#endif
-        effects_teardown();
-        music_shutdown();
-        effects_free();
-        fclose(report);
+    FILE *log_flag = fopen("sdmc:/3ds/Asphalt4/profile-enable-log.txt", "r");
+    if (log_flag) {
+        fclose(log_flag);
+        report = fopen("sdmc:/3ds/Asphalt4/render.log", "w");
     }
+    uint64_t start = osGetTime();
+    FILE *no_reuse = fopen("sdmc:/3ds/Asphalt4/profile-no-garage-reuse.txt", "r");
+    if (no_reuse) {
+        garage_reuse_enabled = false;
+        fclose(no_reuse);
+    }
+    FILE *race_reuse = fopen("sdmc:/3ds/Asphalt4/profile-no-race-reuse.txt", "r");
+    race_reuse_enabled = race_reuse == NULL;
+    if (race_reuse)
+        fclose(race_reuse);
+    FILE *verbose = fopen("sdmc:/3ds/Asphalt4/profile-verbose.txt", "r");
+    profile_verbose = verbose != NULL;
+    if (verbose)
+        fclose(verbose);
+    FILE *cache = fopen("sdmc:/3ds/Asphalt4/profile-no-archive-cache.txt", "r");
+    archive_cache_disabled = cache != NULL;
+    if (cache)
+        fclose(cache);
+    FILE *sync_log = fopen("sdmc:/3ds/Asphalt4/profile-sync-log.txt", "r");
+    profile_sync_log = sync_log != NULL || profile_verbose;
+    if (sync_log)
+        fclose(sync_log);
+    FILE *reference = fopen("sdmc:/3ds/Asphalt4/profile-reference-tiling.txt", "r");
+    bool reference_tiling = reference != NULL;
+    if (reference)
+        fclose(reference);
+    render_set_reference_tiling(reference_tiling);
+    if (report && !profile_sync_log)
+        setvbuf(report, NULL, _IOFBF, 16 * 1024);
+    profile_started = profile_previous = svcGetSystemTick();
+    probe_log("PROFILE race reuse=%s\n", race_reuse_enabled ? "on" : "off");
+    probe_log("PROFILE mode verbose=%u archive_cache=%s sync_log=%u tiling=%s\n",
+              profile_verbose, archive_cache_disabled ? "off" : "race-loading", profile_sync_log,
+              reference_tiling ? "reference" : "lookup");
+#ifdef ASPHALT_HARDWARE
+    bool new3ds = false;
+    probe_log("Asphalt 4 / New 3DS race diagnostic\n");
+    if (R_SUCCEEDED(APT_CheckNew3DS(&new3ds))) {
+        if (new3ds)
+            osSetSpeedupEnable(true);
+        image = memalign(4096, (TOTAL + 4095) & ~4095u);
+        probe_log("PROFILE hardware new3ds=%u\n", new3ds);
+    } else
+        probe_log("ERROR could not identify the 3DS model\n");
+#else
+    probe_log("Asphalt 4 Stage 2 / Azahar-only textured draw probe\n");
+    image = malloc(TOTAL);
+#endif
+    probe_log("IMAGE reservation %u bytes (temporary input %u bytes)\n",
+             (unsigned)TOTAL, EXPECTED_SIZE);
+    if (image && load_image()) {
+        if (!play_opening_movie()) {
+            close_report();
+            gfxExit();
+            return 0;
+        }
+        profile_checkpoint("image_loaded", 0);
+        bind_calls();
+        install_archive_inflate();
+        install_audio_hooks();
+        install_race_steering();
+        disable_play_more_games();
+        remove_info_entries();
+        configure_race_menus();
+        remove_unavailable_menu_actions();
+#ifdef ASPHALT_HARDWARE
+        if (prepare_hardware_code()) {
+            probe_log("BEGIN whole instruction-cache invalidate\n");
+            invalidate_code();
+            probe_log("END whole instruction-cache invalidate\n");
+            run_guest();
+        } else {
+            probe_log("ERROR code permission transition failed\n");
+        }
+#else
+        invalidate_code();
+        run_guest();
+#endif
+    } else if (!image) {
+        probe_log("ERROR image allocation failed\n");
+    }
+    probe_log("ELAPSED %llu ms system clock (load to stop)\n",
+             (unsigned long long)(osGetTime() - start));
+#ifdef ASPHALT_HARDWARE
+    probe_log("RESULT %s (hardware race diagnostic)\n", test_exited ? "USER EXIT" : "STOPPED");
+#else
+    probe_log("RESULT FAIL (normal engine startup trace stopped)\n");
+#endif
+    effects_teardown();
+    music_shutdown();
+    effects_free();
+    close_report();
 #ifndef ASPHALT_HARDWARE
     free(image);
 #endif

@@ -39,3 +39,7 @@ bool game_tuning_active(void);
 typedef enum { UI_ALIGNMENT_NONE, UI_ALIGNMENT_CITY, UI_ALIGNMENT_PAUSE, UI_ALIGNMENT_TUNING,
                UI_ALIGNMENT_RACE, UI_ALIGNMENT_RESULTS } UiAlignmentPage;
 UiAlignmentPage game_ui_alignment_page(void);
+
+bool game_garage_profile_active(void);
+bool game_garage_reuse_enabled(void);
+bool game_race_reuse_enabled(void);

@@ -131,6 +131,7 @@ def run(core_path, app, frames, output, guest, ipa_path, taps, title_tap, keys, 
 
         folder = Path(tmp) / "Azahar/sdmc/3ds/Asphalt4"
         folder.mkdir(parents=True)
+        (folder / "profile-enable-log.txt").touch()
         shutil.copyfile(guest, folder / "ASPHALT4")
         if ipa_path:
             bundle = folder / "ASPHALT4.app"

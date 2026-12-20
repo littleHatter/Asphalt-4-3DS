@@ -270,6 +270,7 @@ static void get_renderbuffer(unsigned kind, unsigned pname, int *out)
 
 static bool minimap_draws;
 static bool frame_open, race_paced;
+static uint64_t previous_race_present_end;
 static u32 last_blank, three_refreshes, late_frames, max_interval;
 static u64 sample_tick;
 
@@ -642,7 +643,89 @@ static void dim_buffered_top(void)
     }
 }
 
-static void submit(uint32_t rgba, unsigned mask, bool draw, bool racing, bool paused, bool tuning)
+typedef struct {
+    uint64_t frame, vertices, lit_vertices, flush, submit;
+    uint64_t begin, stereo_fence, frame_sync, vblank;
+    unsigned draws, references, lit_references, reused, frames, skipped_vblanks;
+    unsigned unlit_perspective_refs, repeated_unlit_refs;
+} GarageProfile;
+
+static GarageProfile frame_profile, garage_total;
+static uint64_t garage_previous;
+static bool garage_measuring, garage_detail, profile_checked, race_measuring;
+static bool garage_detail_done;
+static bool garage_tuning, garage_previous_tuning;
+
+static void finish_garage_profile(uint64_t end)
+{
+    if (garage_tuning != garage_previous_tuning) {
+        garage_total = (GarageProfile){0};
+        garage_previous = 0;
+    }
+    if (garage_measuring && garage_previous) {
+        garage_total.frame += end - garage_previous;
+        garage_total.vertices += frame_profile.vertices;
+        garage_total.lit_vertices += frame_profile.lit_vertices;
+        garage_total.flush += frame_profile.flush;
+        garage_total.submit += frame_profile.submit;
+        garage_total.begin += frame_profile.begin;
+        garage_total.stereo_fence += frame_profile.stereo_fence;
+        garage_total.frame_sync += frame_profile.frame_sync;
+        garage_total.vblank += frame_profile.vblank;
+        garage_total.skipped_vblanks += frame_profile.skipped_vblanks;
+        garage_total.draws += frame_profile.draws;
+        garage_total.reused += frame_profile.reused;
+        garage_total.references += frame_profile.references;
+        garage_total.lit_references += frame_profile.lit_references;
+        if (++garage_total.frames == 60) {
+            double scale = 60.0 * CPU_TICKS_PER_MSEC;
+            uint64_t sync = garage_total.begin + garage_total.stereo_fence +
+                            garage_total.frame_sync + garage_total.vblank;
+            uint64_t measured = garage_total.vertices + garage_total.flush +
+                                garage_total.submit + sync;
+            uint64_t other = garage_total.frame > measured ? garage_total.frame - measured : 0;
+            probe_log("GARAGE PROFILE frames=60 frame_ms=%.2f vertex_ms=%.2f lit_vertex_ms=%.2f flush_ms=%.2f submit_ms=%.2f sync_ms=%.2f other_ms=%.2f draws=%u refs=%u lit_refs=%u reused=%u reuse=%s eyes=%u screen=%s begin_ms=%.2f stereo_fence_ms=%.2f frame_sync_ms=%.2f vblank_ms=%.2f skipped_vblanks=%u\n",
+                      garage_total.frame / scale, garage_total.vertices / scale,
+                      garage_total.lit_vertices / scale, garage_total.flush / scale,
+                      garage_total.submit / scale, sync / scale, other / scale,
+                      garage_total.draws, garage_total.references, garage_total.lit_references,
+                      garage_total.reused, game_garage_reuse_enabled() ? "on" : "off",
+                      !bottom_crop_origin && stereo_active ? 2u : 1u,
+                      garage_tuning ? "tuning" : "car",
+                      garage_total.begin / scale, garage_total.stereo_fence / scale,
+                      garage_total.frame_sync / scale, garage_total.vblank / scale,
+                      garage_total.skipped_vblanks);
+            garage_total = (GarageProfile){0};
+            end = svcGetSystemTick();
+        }
+    }
+    if (!garage_measuring)
+        garage_total = (GarageProfile){0};
+    garage_previous = garage_measuring ? end : 0;
+    garage_previous_tuning = garage_tuning;
+    frame_profile = (GarageProfile){0};
+    garage_detail = profile_checked = false;
+}
+
+static void sync_menu_frame(uint64_t timing, bool garage_menu)
+{
+    C3D_FrameSync();
+    if (timing) {
+        uint64_t now = svcGetSystemTick();
+        frame_profile.frame_sync += now - timing;
+        timing = now;
+    }
+    if (garage_menu && osGet3DSliderState() <= 0.0f) {
+        ++frame_profile.skipped_vblanks;
+        return;
+    }
+    gspWaitForVBlank();
+    if (timing)
+        frame_profile.vblank += svcGetSystemTick() - timing;
+}
+
+static void submit(uint32_t rgba, unsigned mask, bool draw, bool racing, bool paused, bool tuning,
+                   uint64_t present_start)
 {
     if ((paused || tuning) && !pause_target) {
         pause_target = C3D_RenderTargetCreate(240, 320, GPU_RB_RGBA8, GPU_RB_DEPTH24);
@@ -656,15 +739,25 @@ static void submit(uint32_t rgba, unsigned mask, bool draw, bool racing, bool pa
         probe_log("BOTTOM crop origin=%u\n", crop);
     bottom_crop_origin = crop;
     if (crop) {
+        uint64_t timing = garage_measuring ? svcGetSystemTick() : 0;
         if (!frame_open)
             require(C3D_FrameBegin(C3D_FRAME_SYNCDRAW), "pause frame begin failed");
+        if (timing) {
+            uint64_t now = svcGetSystemTick();
+            frame_profile.begin += now - timing;
+            timing = now;
+        }
         frame_open = false;
         draw_eye(pause_target, tuning ? rgba : 0x000000ff, C3D_CLEAR_ALL, draw, 0, false, crop);
         if (entering_overlay && draw)
             dim_buffered_top();
         C3D_FrameEnd(GX_CMDLIST_FLUSH);
-        C3D_FrameSync();
-        gspWaitForVBlank();
+        if (timing) {
+            uint64_t now = svcGetSystemTick();
+            frame_profile.submit += now - timing;
+            timing = now;
+        }
+        sync_menu_frame(timing, garage_measuring && tuning && !paused && !racing);
         bottom_course = BOTTOM_OVERLAY; /* Force replacement when leaving the pause menu. */
         race_paced = false;
         return;
@@ -692,37 +785,80 @@ static void submit(uint32_t rgba, unsigned mask, bool draw, bool racing, bool pa
         stereo_active = stereo;
         probe_log("STEREO eyes=%u\n", stereo ? 2 : 1);
     }
+    uint64_t timing = garage_measuring ? svcGetSystemTick() : 0;
     if (!frame_open)
         require(C3D_FrameBegin(racing ? 0 : C3D_FRAME_SYNCDRAW), "PICA frame begin failed");
+    if (timing) {
+        uint64_t now = svcGetSystemTick();
+        frame_profile.begin += now - timing;
+        timing = now;
+    }
     frame_open = false;
     static bool first_menu_finished;
     bool trace_menu = stereo && !racing && !first_menu_finished;
     if (trace_menu) probe_log("STEREO first menu submission\n");
     float eye = stereo ? 0.025f * slider : 0;
+    uint64_t draw_start = racing ? svcGetSystemTick() : 0;
     draw_eye(target, rgba, mask, draw, eye, racing, false);
     if (stereo) draw_eye(right_target, rgba, mask, draw, -eye, racing, false);
     if (racing) {
+        static uint64_t vertex_ticks, lit_vertex_ticks;
+        static uint64_t fence_ticks, pacing_ticks, previous_fence_ticks;
+        static uint64_t between_present_ticks, draw_ticks, present_other_ticks;
+        uint64_t pacing_start = svcGetSystemTick();
+        static unsigned lit_refs, unlit_refs, repeated_refs, reused_refs;
         u32 blank = C3D_FrameCounter(0);
         while (race_paced && blank - last_blank < 3) {
             gspWaitForVBlank();
             blank = C3D_FrameCounter(0);
         }
+        uint64_t pacing_elapsed = svcGetSystemTick() - pacing_start;
         C3D_FrameEnd(GX_CMDLIST_FLUSH);
         u64 now = svcGetSystemTick();
         if (race_paced) {
+            fence_ticks += previous_fence_ticks;
+            pacing_ticks += pacing_elapsed;
+            uint64_t draw_elapsed = pacing_start - draw_start;
+            uint64_t between_presents = present_start - previous_race_present_end;
+            between_present_ticks += between_presents > frame_profile.vertices
+                ? between_presents - frame_profile.vertices : 0;
+            draw_ticks += draw_elapsed;
+            present_other_ticks += now - present_start - draw_elapsed - pacing_elapsed;
+            vertex_ticks += frame_profile.vertices;
+            lit_vertex_ticks += frame_profile.lit_vertices;
+            lit_refs += frame_profile.lit_references;
+            unlit_refs += frame_profile.unlit_perspective_refs;
+            repeated_refs += frame_profile.repeated_unlit_refs;
+            reused_refs += frame_profile.reused;
             u32 interval = blank - last_blank;
             if (interval == 3) ++three_refreshes;
             else ++late_frames;
             if (interval > max_interval) max_interval = interval;
             if (three_refreshes + late_frames == 40) {
-                probe_log("PACE frames=40 fps=%.2f three=%lu late=%lu max_refreshes=%lu\n",
+                const double ticks_per_sample_ms = 40.0 * CPU_TICKS_PER_MSEC;
+                probe_log("PACE frames=40 fps=%.2f three=%lu late=%lu max_refreshes=%lu vertex_ms=%.2f lit_vertex_ms=%.2f lit_refs=%u unlit_perspective_refs=%u repeated_unlit_refs=%u reused=%u reuse=%s eyes=%u gpu_fence_ms=%.2f pacing_wait_ms=%.2f between_present_other_ms=%.2f draw_submit_ms=%.2f present_other_ms=%.2f\n",
                     40.0 * SYSCLOCK_ARM11 / (now - sample_tick),
                     (unsigned long)three_refreshes, (unsigned long)late_frames,
-                    (unsigned long)max_interval);
+                    (unsigned long)max_interval,
+                    vertex_ticks / (40.0 * CPU_TICKS_PER_MSEC),
+                    lit_vertex_ticks / (40.0 * CPU_TICKS_PER_MSEC),
+                    lit_refs, unlit_refs, repeated_refs, reused_refs, game_race_reuse_enabled() ? "on" : "off",
+                    stereo ? 2u : 1u, fence_ticks / ticks_per_sample_ms,
+                    pacing_ticks / ticks_per_sample_ms,
+                    between_present_ticks / ticks_per_sample_ms, draw_ticks / ticks_per_sample_ms,
+                    present_other_ticks / ticks_per_sample_ms);
+                fence_ticks = pacing_ticks = 0;
+                between_present_ticks = draw_ticks = present_other_ticks = 0;
+                vertex_ticks = lit_vertex_ticks = 0;
+                lit_refs = unlit_refs = repeated_refs = reused_refs = 0;
                 three_refreshes = late_frames = max_interval = 0;
                 sample_tick = now;
             }
         } else {
+            fence_ticks = pacing_ticks = 0;
+            between_present_ticks = draw_ticks = present_other_ticks = 0;
+            vertex_ticks = lit_vertex_ticks = 0;
+            lit_refs = unlit_refs = repeated_refs = reused_refs = 0;
             three_refreshes = late_frames = max_interval = 0;
             sample_tick = now;
         }
@@ -730,20 +866,31 @@ static void submit(uint32_t rgba, unsigned mask, bool draw, bool racing, bool pa
         race_paced = true;
         /* Blocking begin drains the submitted GPU queue before guest code can
            rewrite the shared vertices or release a texture. */
+        uint64_t fence_start = svcGetSystemTick();
         require(C3D_FrameBegin(0), "PICA frame fence failed");
+        previous_fence_ticks = svcGetSystemTick() - fence_start;
         frame_open = true;
     } else {
         C3D_FrameEnd(GX_CMDLIST_FLUSH);
+        if (timing) {
+            uint64_t now = svcGetSystemTick();
+            frame_profile.submit += now - timing;
+            timing = now;
+        }
         if (stereo) {
             require(C3D_FrameBegin(0), "menu stereo GPU fence failed");
             frame_open = true;
+            if (timing) {
+                uint64_t now = svcGetSystemTick();
+                frame_profile.stereo_fence += now - timing;
+                timing = now;
+            }
             if (trace_menu) {
                 first_menu_finished = true;
                 probe_log("STEREO first menu GPU complete\n");
             }
         }
-        C3D_FrameSync();
-        gspWaitForVBlank();
+        sync_menu_frame(timing, garage_measuring && !paused && !stereo);
         race_paced = false;
     }
 }
@@ -1913,6 +2060,39 @@ static void align_minimap(Vertex *vertices, unsigned count, bool lines)
     }
 }
 
+/* The race HUD uses a cropped part of the interface sheet for this
+ * backing. Identify it in the original UV space before atlas remapping. */
+static void shorten_nitro_backing(Vertex *vertices, unsigned count, unsigned stride)
+{
+    for (unsigned i = 0; i + stride <= count; i += stride) {
+        float left = INFINITY, right = -INFINITY, top = INFINITY, bottom = -INFINITY;
+        float u0 = INFINITY, u1 = -INFINITY, v0 = INFINITY, v1 = -INFINITY;
+        for (unsigned j = i; j < i + stride; ++j) {
+            const Vertex *v = &vertices[j];
+            float x = 200 * (1 - v->y), y = 120 * (1 - v->x);
+            left = fminf(left, x);
+            right = fmaxf(right, x);
+            top = fminf(top, y);
+            bottom = fmaxf(bottom, y);
+            float u = 512 * v->u, row = 512 * (1 - v->v);
+            u0 = fminf(u0, u);
+            u1 = fmaxf(u1, u);
+            v0 = fminf(v0, row);
+            v1 = fmaxf(v1, row);
+        }
+        if (fabsf(left) > 0.25f || fabsf(right - 126.66667f) > 0.25f ||
+            fabsf(top - 225) > 0.25f || fabsf(bottom - 240) > 0.25f ||
+            fabsf(u0 - 299) > 0.25f || fabsf(u1 - 451) > 0.25f ||
+            fabsf(v0 - 453) > 0.25f || fabsf(v1 - 473) > 0.25f)
+            continue;
+
+        float anchor = 1 - left / 200;
+        float scale = 1 - 8.0f / (right - left);
+        for (unsigned j = i; j < i + stride; ++j)
+            vertices[j].y = anchor + (vertices[j].y - anchor) * scale;
+    }
+}
+
 /* Snap HUD rectangles in the final LCD grid. A small V bias avoids
  * interpolating an axis-aligned row exactly at a nearest-texel boundary. */
 static bool align_ui_quads(Vertex *vertices, unsigned count, unsigned stride, unsigned texture,
@@ -2033,6 +2213,38 @@ static void align_tuning_rectangles(Vertex *vertices, unsigned count, unsigned m
     }
 }
 
+static void garage_describe_draw(const uint16_t *elements, unsigned count, const Vertex *vertices)
+{
+    uint8_t seen[(10000 + 7) / 8] = {0};
+    unsigned unique = 0, unclippable = 0;
+    float lo_x = INFINITY, hi_x = -INFINITY;
+    float lo_y = INFINITY, hi_y = -INFINITY;
+    for (unsigned i = 0; i < count; ++i) {
+        unsigned index = elements[i], bit = 1u << (index & 7);
+        if (!(seen[index / 8] & bit)) {
+            seen[index / 8] |= bit;
+            ++unique;
+        }
+        const Vertex *v = &vertices[i];
+        if (v->w <= 0 || v->z > 0 || v->z < -v->w) {
+            ++unclippable;
+            continue;
+        }
+        float x = v->x / v->w;
+        float y = v->y / v->w;
+        lo_x = fminf(lo_x, x);
+        hi_x = fmaxf(hi_x, x);
+        lo_y = fminf(lo_y, y);
+        hi_y = fmaxf(hi_y, y);
+    }
+    probe_log("GARAGE DRAW texture=%u lit=%u refs=%u unique=%u clip_x_min=%.3f clip_x_max=%.3f clip_y_min=%.3f clip_y_max=%.3f outside_depth_refs=%u\n",
+              texture_binding, lighting_enabled, count, unique,
+              unclippable == count ? 0.0 : (double)lo_x,
+              unclippable == count ? 0.0 : (double)hi_x,
+              unclippable == count ? 0.0 : (double)lo_y,
+              unclippable == count ? 0.0 : (double)hi_y, unclippable);
+}
+
 static void draw_elements(unsigned mode, int count, unsigned type, const uint16_t *elements)
 {
     probe_log("DRAW mode=%x count=%d type=%x v=%d uv=%d t=%u clear=%d p=%u m=%u queued=%d staged=%u batches=%u\n", mode,count,type,vertex_enabled,uv_enabled,texture_binding,pending_clear,projection_depth,model_depth,quad_queued,vertex_count,draw_count);
@@ -2051,16 +2263,47 @@ static void draw_elements(unsigned mode, int count, unsigned type, const uint16_
         probe_log("RACE skipped framebuffer composite quad\n");
         return;
     }
+    if (!profile_checked) {
+        profile_checked = true;
+        race_measuring = game_race_hud_active();
+        garage_tuning = !race_measuring && game_tuning_active();
+        garage_measuring = !race_measuring && (garage_tuning || game_garage_profile_active());
+        garage_detail = garage_measuring && !garage_detail_done;
+    }
     unsigned staged_count = mode == 1 ? (unsigned)count * 3 : (unsigned)count;
     require(staged_count <= MAX_VERTICES - vertex_count, "expanded draw exceeds staging capacity");
     uint64_t start = svcGetSystemTick();
     if (!quad)
         quad = linearAlloc((MAX_VERTICES + FOCUS_VERTICES + DIM_VERTICES + GUIDE_VERTICES) * sizeof(Vertex));
     require(quad != NULL, "vertex staging allocation failed");
+    bool race_unlit = race_measuring && perspective_active && !lighting_enabled;
+    bool reuse = (garage_measuring && perspective_active && lighting_enabled &&
+                  game_garage_reuse_enabled()) ||
+                 (race_unlit && game_race_reuse_enabled());
+    static uint16_t first_vertex[10000];
+    uint8_t seen[(10000 + 7) / 8];
+    unsigned reused = 0, repeated = 0;
+    if (reuse || race_unlit)
+        memset(seen, 0, sizeof seen);
     for (int i = 0; i < count; ++i) {
         unsigned index = elements[i];
         Vertex *vertex = &quad[vertex_count + i];
         require(index < 10000, "unexpected immediate sprite index");
+        if (reuse || race_unlit) {
+            unsigned bit = 1u << (index & 7);
+            if (seen[index / 8] & bit) {
+                ++repeated;
+                if (reuse) {
+                    *vertex = quad[vertex_count + first_vertex[index]];
+                    ++reused;
+                    continue;
+                }
+            } else {
+                seen[index / 8] |= bit;
+                if (reuse)
+                    first_vertex[index] = (uint16_t)i;
+            }
+        }
         const uint8_t *point = guest_positions + index * position_stride;
         float x = vertex_coordinate(point, 0), y = vertex_coordinate(point, 1);
         float cx, cy, cz = 0, cw = 1;
@@ -2115,6 +2358,25 @@ static void draw_elements(unsigned mode, int count, unsigned type, const uint16_
         if (lighting_enabled && position_count == 3)
             shade_garage_vertex(vertex, index, x, y, vertex_coordinate(point, 2));
     }
+    if (garage_measuring || race_measuring) {
+        ++frame_profile.draws;
+        frame_profile.reused += reused;
+        uint64_t elapsed = svcGetSystemTick() - start;
+        frame_profile.vertices += elapsed;
+        frame_profile.references += count;
+        if (race_unlit) {
+            frame_profile.unlit_perspective_refs += count;
+            frame_profile.repeated_unlit_refs += repeated;
+        }
+        if (lighting_enabled && position_count == 3) {
+            frame_profile.lit_vertices += elapsed;
+            frame_profile.lit_references += count;
+        }
+        if (garage_detail && perspective_active) {
+            garage_describe_draw(elements, count, quad + vertex_count);
+            garage_detail_done = true;
+        }
+    }
     UiAlignmentPage ui_page = perspective_active ? UI_ALIGNMENT_NONE : game_ui_alignment_page();
     if (!perspective_active && !units[0].enabled && !units[1].enabled &&
         (mode == 1 || mode == 4)) {
@@ -2151,7 +2413,10 @@ static void draw_elements(unsigned mode, int count, unsigned type, const uint16_
         menu_curve_uniform = shaderInstanceGetUniformLocation(shader.vertexShader, "menu_curve");
         require(eye_uniform >= 0 && menu_curve_uniform >= 0, "missing stereo uniform");
     }
-    if (!perspective_active && units[0].enabled && (mode == 4 || mode == 5)) {
+    /* Results reuse the menu sheet, and meter segments overlap the hidden
+       multiplayer button's rectangle. Keep all results quads. */
+    if (!perspective_active && units[0].enabled && ui_page != UI_ALIGNMENT_RESULTS &&
+        (mode == 4 || mode == 5)) {
         bool race_hud_frame = game_race_hud_active();
         staged_count = filter_menu_controls(quad + vertex_count, staged_count, units[0].binding, mode == 5, race_hud_frame);
         if (!staged_count)
@@ -2170,13 +2435,16 @@ static void draw_elements(unsigned mode, int count, unsigned type, const uint16_
     draws[draw_count].first = vertex_count;
     draws[draw_count].count = staged_count;
     draws[draw_count].mode = mode == 5 ? GPU_TRIANGLE_STRIP : GPU_TRIANGLES;
+    unsigned ui_stride = mode == 4 ? 6 : mode == 5 && staged_count == 4 ? 4 : 0;
+    if (ui_stride && ui_page == UI_ALIGNMENT_RACE && units[0].enabled &&
+        race_interface[units[0].binding])
+        shorten_nitro_backing(quad + vertex_count, staged_count, ui_stride);
     draws[draw_count].texture = bound_draw_texture(0);
     if ((enlarged_label || perspective_active) && units[0].enabled &&
         ui_atlases[units[0].binding].count)
         draws[draw_count].texture = logical_ui(units[0].binding);
     else if (!perspective_active && units[0].enabled)
         draws[draw_count].texture = map_ui(units[0].binding, quad+vertex_count,count,mode,draws[draw_count].texture);
-    unsigned ui_stride = mode == 4 ? 6 : mode == 5 && staged_count == 4 ? 4 : 0;
     C3D_Tex *ui_texture = draws[draw_count].texture;
     draw_linear_arrow[draw_count] = !perspective_active && ui_stride &&
         (units[0].enabled || ui_page == UI_ALIGNMENT_RESULTS) &&
@@ -2236,18 +2504,23 @@ unsigned render_completed_scene_frames(void)
 
 bool render_present(unsigned kind, bool racing, bool menu, bool paused, bool tuning)
 {
+    uint64_t present_start = racing ? svcGetSystemTick() : 0;
     enlarge_menu_labels = menu;
     require(kind == RENDERBUFFER && rb == color && fb == 1 && !model_depth && !projection_depth,
             "unsupported guest present");
     uint64_t start = osGetTime();
     if (!pending_clear)
         return true;
+    uint64_t flush_start = garage_measuring ? svcGetSystemTick() : 0;
     if (vertex_count)
         GSPGPU_FlushDataCache(quad, vertex_count * sizeof(Vertex));
+    if (flush_start) frame_profile.flush += svcGetSystemTick() - flush_start;
     hidden_menu_controls = menu ? staged_hidden_controls : 0;
     staged_hidden_controls = 0;
-    submit(initial_clear_color, clear_mask, quad_queued, racing, paused, tuning);
+    submit(initial_clear_color, clear_mask, quad_queued, racing, paused, tuning, present_start);
     clear_mask = 0;
+    finish_garage_profile(svcGetSystemTick());
+    garage_measuring = race_measuring = false;
     ++completed_frames;
     if (staged_scene)
         ++completed_scene_frames;
@@ -2263,6 +2536,8 @@ bool render_present(unsigned kind, bool racing, bool menu, bool paused, bool tun
               (unsigned long long)(osGetTime() - start));
     probe_log("citro3d drawing=%.3f ms processing=%.3f ms (submitted frame and transfer)\n",
               (double)C3D_GetDrawingTime(), (double)C3D_GetProcessingTime());
+    if (racing)
+        previous_race_present_end = svcGetSystemTick();
     return true;
 }
 
